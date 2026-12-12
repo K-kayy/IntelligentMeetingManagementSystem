@@ -1,5 +1,6 @@
 from pathlib import Path
 import streamlit as st
+from db_sync import load_shared_state, save_shared_state
 from meeting_engine import MeetingEngine, style_seating_dataframe
 from stitch_theme import apply_stitch_style, render_stitch_header
 
@@ -8,6 +9,7 @@ apply_stitch_style()
 
 # Optional admin passcode (set to "" if you only want admin member selection)
 ADMIN_PASSCODE = "admin123"
+SESSION_ID = "default"
 
 
 @st.cache_resource
@@ -18,6 +20,40 @@ def get_engine() -> MeetingEngine:
 engine = get_engine()
 members_info = engine.get_members_info()
 admin_members = [m for m in members_info if int(m.get("is_admin", 0)) == 1]
+
+
+def build_snapshot_payload() -> dict:
+    snap = engine.get_summary()
+    return {
+        "question": snap.get("question", ""),
+        "voting_open": bool(snap.get("voting_open", False)),
+        "quorum_ok": bool(snap.get("quorum_ok", False)),
+        "present_count": int(snap.get("present_count", 0)),
+        "absent_count": int(snap.get("absent_count", 0)),
+        "total_members": int(snap.get("total_members", 0)),
+        "present_members": list(snap.get("present_members", [])),
+        "absent_members": list(snap.get("absent_members", [])),
+        "total_votes": int(snap.get("total_votes", 0)),
+        "yes_count": int(snap.get("yes_count", 0)),
+        "no_count": int(snap.get("no_count", 0)),
+        "abstain_count": int(snap.get("abstain_count", 0)),
+        "mic_requests": list(snap.get("mic_requests", [])),
+        "discussion_log": list(snap.get("discussion_log", [])),
+    }
+
+
+def sync_server_state_to_db() -> dict:
+    remote = load_shared_state(SESSION_ID) or {}
+    payload = build_snapshot_payload()
+
+    # Keep client votes/mic requests if engine doesn't already have newer ones
+    if not payload["mic_requests"] and remote.get("mic_requests"):
+        payload["mic_requests"] = remote["mic_requests"]
+    if not payload["discussion_log"] and remote.get("discussion_log"):
+        payload["discussion_log"] = remote["discussion_log"]
+
+    save_shared_state(payload, session_id=SESSION_ID)
+    return payload
 
 
 def check_admin_access() -> bool:
@@ -44,6 +80,9 @@ def check_admin_access() -> bool:
 @st.fragment(run_every="1s")
 def live_server_view():
     snap = engine.get_summary()
+    remote = load_shared_state(SESSION_ID)
+    if remote:
+        snap = {**snap, **remote}
 
     render_stitch_header(
         session_tag="SERVER CONTROL · ADMIN & QUORUM MANAGEMENT",
@@ -89,7 +128,8 @@ def live_server_view():
         note_text = st.text_input("Add Discussion Note / Transcript Entry", value="", placeholder="Enter spoken point or discussion note...", key="note_text_input")
         if st.button("Add Discussion Note", key="btn_add_note"):
             engine.add_discussion_note(note_speaker, note_text)
-            st.toast("Discussion note recorded.")
+            sync_server_state_to_db()
+            st.toast("Discussion note recorded and synced.")
 
         if snap["discussion_log"]:
             for entry in snap["discussion_log"][-6:]:
@@ -106,20 +146,23 @@ def live_server_view():
         if b_up.button("Upload Question", type="primary", width="stretch", key="btn_upload_q"):
             if q_text.strip():
                 engine.upload_question(q_text)
-                st.success("Question uploaded and voting opened.")
+                sync_server_state_to_db()
+                st.success("Question uploaded, voting opened, and synced to Supabase.")
             else:
                 st.warning("Please enter a question first.")
 
         if b_close.button("Close Voting", width="stretch", key="btn_close_v"):
             engine.close_voting()
-            st.info("Voting closed.")
+            sync_server_state_to_db()
+            st.info("Voting closed and synced to Supabase.")
 
         clear_mics = st.checkbox("Also clear speaking/mic queue on reset", value=False, key="chk_clear_mics")
         clear_disc = st.checkbox("Also clear floor discussion log on reset", value=False, key="chk_clear_disc")
         if st.button("Reset Voting / New Session", width="stretch", key="btn_reset_round"):
             engine.reset_voting_round(clear_mic_requests=clear_mics, clear_discussion=clear_disc)
+            sync_server_state_to_db()
             st.session_state.pop("last_export", None)
-            st.info("Voting round reset. Ready for a new question or session.")
+            st.info("Voting round reset and synced to Supabase.")
 
         st.write(f"**Active Question:** {snap['question'] or 'None'}")
         st.write(f"**Voting State:** {'Open' if snap['voting_open'] else 'Closed'}")
